@@ -1,0 +1,144 @@
+package zipwriter
+
+import octets
+import std.bytes
+import std.format
+import std.text
+import zip
+
+fn wordOr(outcome Result<void, Error>) String {
+    match outcome {
+        Ok: "ok"
+        Err(reason): Reason(reason)
+    }
+}
+
+fn wordsOf(data bytes.Bytes) String {
+    const words = octets.FromBytes(data).Text() else {
+        return "?"
+    }
+    words
+}
+
+// Returns what another package reads from an archive.
+fn read(data octets.Octets) String {
+    const opened = zip.NewReader(data.Bytes()) else reason {
+        return zip.Describe(reason)
+    }
+    var from = opened
+    var out = ""
+    while true {
+        const next = from.Next() else reason {
+            return zip.Describe(reason)
+        }
+        const file = next else {
+            break
+        }
+        const inside = from.Open(file) else reason {
+            return zip.Describe(reason)
+        }
+        out += file.Name + " " + format.U64(file.Mode % 65536) + " " +
+            format.U64(file.Method) + " " + wordsOf(inside) + "\n"
+    }
+    out
+}
+
+test "archives are read by others" {
+    var to = New()
+    var options = Usual()
+    const words = octets.FromText("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    expect(wordOr(to.Add("a.txt", words, options)) == "ok")
+    options.Mode = 493
+    options.Level = 0
+    expect(wordOr(to.Add("folder/b", words, options)) == "ok")
+    expect(wordOr(to.Add("è/empty", octets.New(), options)) == "ok")
+    expect(wordOr(to.AddFolder("nothing", options)) == "ok")
+    expect(wordOr(to.AddLink("link", "a.txt", options)) == "ok")
+    expect(wordOr(to.Add("short", octets.FromText("x"), Usual())) == "ok")
+    const all = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    const wanted = "a.txt 33188 8 " + all + "\nfolder/b 33261 0 " + all +
+        "\nè/empty 33261 0 \nnothing/ 16877 0 \nlink 41471 0 a.txt\n" +
+        "short 33188 0 x\n"
+    expect(read(to.Finish()) == wanted)
+    expect(wordOr(to.Add("late", words, options)) == "the archive is finished")
+    expect(to.Finish().IsEmpty())
+}
+
+test "archives can be taken in pieces" {
+    var whole = New()
+    var parts = New()
+    var out = octets.New()
+    var at u64 = 0
+    while at < 50 {
+        const name = "file" + format.U64(at)
+        const data = octets.FromText(name + name + name)
+        expect(wordOr(whole.Add(name, data, Usual())) == "ok")
+        expect(wordOr(parts.Add(name, data, Usual())) == "ok")
+        out.Add(parts.Take())
+        at += 1
+    }
+    out.Add(parts.Finish())
+    expect(out.Equal(whole.Finish()))
+}
+
+test "bad names are refused" {
+    var to = New()
+    const names = [
+        "", "/", "/etc/x", "a/", "a//b", "../a", "a/..", "a/./b", "a\\b"
+    ]
+    for name in names {
+        const wanted = "the name " + name + " cannot be used in an archive"
+        expect(wordOr(to.Add(name, octets.New(), Usual())) == wanted)
+    }
+    expect(wordOr(to.Add("a...b/..c", octets.New(), Usual())) == "ok")
+    const twice = "the archive has two entries named a...b/..c"
+    expect(wordOr(to.AddFolder("a...b/..c", Usual())) == twice)
+}
+
+test "times are kept" {
+    // The numbers come from the zipfile module of Python.
+    expect(clockOf(0) == 2162688)
+    expect(clockOf(315532800) == 2162688)
+    expect(clockOf(1709209821) == 1482515402)
+    expect(clockOf(951868799) == 677232509)
+    expect(clockOf(4107542399) == 4032610173)
+    expect(clockOf(18446744073709551615) == 4288659325)
+    expect(timeField(315532800).IsEmpty())
+    expect(timeField(1709209821).Hex() == "5554050001dd78e065")
+}
+
+test "numbers that are too large go to another field" {
+    expect(wideField(10, 10, 10).IsEmpty())
+    expect(wideField(10, 10, 4294967296).Hex() == "010008000000000001000000")
+    const both = "0100100000000000010000000500000000000000"
+    expect(wideField(4294967296, 5, 7).Hex() == both)
+    const comment = commentOf(text.Copy("è"))
+    expect(comment.Len() == 2)
+}
+
+test "more entries than the usual end can count" {
+    var to = New()
+    var at u64 = 0
+    var options = Usual()
+    options.Level = 0
+    while at < 65536 {
+        expect(wordOr(to.Add(format.U64(at), octets.New(), options)) == "ok")
+        at += 1
+    }
+    const data = to.Finish()
+    const end = data.Len() - 22
+    expect(data.Little(end + 10, 2) == 65535)
+    const opened = zip.NewReader(data.Bytes()) else reason {
+        panic(zip.Describe(reason))
+    }
+    var from = opened
+    var count = 0
+    while true {
+        const next = from.Next() else {
+            break
+        }
+        if next.IsNone() break
+        count += 1
+    }
+    expect(count == 65536)
+}

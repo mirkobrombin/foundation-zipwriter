@@ -1,0 +1,206 @@
+package zipwriter
+
+import crc
+import flate
+import octets
+
+// What an entry holds, as it is stored.
+struct body {
+    method u64
+    data octets.Octets
+    sum u64
+    size u64
+}
+
+fn plain(data octets.Octets) body {
+    body {
+        method = 0
+        data = data.Copy()
+        sum = crc.Sum(data, crc.CRC32())
+        size = u64.From(data.Len())
+    }
+}
+
+fn packed(data octets.Octets, level i32) Option<octets.Octets> {
+    var most = level
+    if most > 9 {
+        most = 9
+    }
+    const made = flate.Compress(.Raw, most, data.Bytes()) else {
+        return .None
+    }
+    .Some(octets.FromBytes(made))
+}
+
+// Holds the first number that does not fit in the usual fields. It stands
+// there to say that another field has the right one.
+@total
+fn largest() u64 {
+    4294967295
+}
+
+@total
+fn atMost(value u64, most u64) u64
+ensures result <= most && result <= value
+{
+    if value > most return most
+    value
+}
+
+// Tells whether every program can put a file with this name where it belongs.
+fn isGoodName(name String) bool {
+    const data = octets.FromText(name)
+    if data.IsEmpty() || data.Len() > 65000 return false
+    if data.Find(0, 0).IsSome() || data.Find(92, 0).IsSome() return false
+    var start usize = 0
+    while start <= data.Len() {
+        const end = data.Find(47, start) else {
+            return isGoodPart(data.Part(start, data.Len()))
+        }
+        if !isGoodPart(data.Part(start, end)) return false
+        start = end + 1
+    }
+    true
+}
+
+fn isGoodPart(part octets.Octets) bool {
+    if part.IsEmpty() return false
+    const word = part.Text() else {
+        return false
+    }
+    word != "." && word != ".."
+}
+
+fn isPlain(data octets.Octets) bool {
+    var at usize = 0
+    while at < data.Len() {
+        if data.At(at) >= 128 return false
+        at += 1
+    }
+    true
+}
+
+fn commentOf(value String) octets.Octets {
+    const data = octets.FromText(value)
+    if data.Len() <= 65000 return data
+    var end usize = 65000
+    // A sign is not cut into halves.
+    while end > 0 && data.At(end) >= 128 && data.At(end) < 192 {
+        end -= 1
+    }
+    data.Part(0, end)
+}
+
+// Returns the fields that stand in front of an entry and in the directory in
+// the same way.
+fn middleOf(
+    name String,
+    body body,
+    options Options,
+    version u64
+) octets.Octets {
+    const raw = octets.FromText(name)
+    var out = octets.New()
+    out.PushLittle(version, 2)
+    var flags u64 = 0
+    if !isPlain(raw) || !isPlain(octets.FromText(options.Comment)) {
+        // The name and the comment are UTF-8.
+        flags = 2048
+    }
+    out.PushLittle(flags, 2)
+    out.PushLittle(body.method, 2)
+    out.PushLittle(clockOf(options.Time), 4)
+    out.PushLittle(body.sum, 4)
+    out.PushLittle(atMost(u64.From(body.data.Len()), largest()), 4)
+    out.PushLittle(atMost(body.size, largest()), 4)
+    out.PushLittle(u64.From(raw.Len()), 2)
+    out
+}
+
+// Returns the numbers that do not fit in the usual fields.
+fn wideField(size u64, stored u64, start u64) octets.Octets {
+    var out = octets.New()
+    const isWide = size >= largest() || stored >= largest()
+    if isWide {
+        out.PushLittle(size, 8)
+        out.PushLittle(stored, 8)
+    }
+    if start >= largest() {
+        out.PushLittle(start, 8)
+    }
+    if out.IsEmpty() return out
+    var whole = octets.New()
+    whole.PushLittle(1, 2)
+    whole.PushLittle(u64.From(out.Len()), 2)
+    whole.Add(out)
+    whole
+}
+
+@total
+fn earliest() u64 {
+    315532800
+}
+
+// The usual field has a local time, of which nobody knows the place, and only
+// even seconds. This one is exact.
+fn timeField(time u64) octets.Octets {
+    var out = octets.New()
+    if time == earliest() || time > 2147483647 return out
+    out.PushLittle(21589, 2)
+    out.PushLittle(5, 2)
+    out.Push(1)
+    out.PushLittle(time, 4)
+    out
+}
+
+// Returns a time as MS-DOS has it: the time of day in the lower half, and the
+// day in the upper one.
+fn clockOf(time u64) u64 {
+    // Between 1980 and 2107.
+    var seconds = time
+    if seconds < earliest() {
+        seconds = earliest()
+    }
+    if seconds > 4354819199 {
+        seconds = 4354819199
+    }
+    const rest = seconds % 86400
+    const clock = rest / 3600 * 2048 + rest / 60 % 60 * 32 + rest % 60 / 2
+    // The years begin in March here, so that the odd day is the last one.
+    const day = seconds / 86400 + 719468
+    const era = day / 146097
+    const inEra = day % 146097
+    const year = (inEra - inEra / 1460 + inEra / 36524 - inEra / 146096) / 365
+    const inYear = inEra - (year * 365 + year / 4 - year / 100)
+    const part = (inYear * 5 + 2) / 153
+    const date = inYear - (part * 153 + 2) / 5 + 1
+    var month = part + 3
+    var whole = year + era * 400
+    if month > 12 {
+        month -= 12
+        whole += 1
+    }
+    ((whole - 1980) * 512 + month * 32 + date) * 65536 + clock
+}
+
+// Ends an archive that is too large for the usual end.
+fn putWideEnd(
+    &data octets.Octets,
+    count u64,
+    start u64,
+    size u64
+) void {
+    data.PushLittle(101075792, 4)
+    data.PushLittle(44, 8)
+    data.PushLittle(813, 2)
+    data.PushLittle(45, 2)
+    data.PushLittle(0, 8)
+    data.PushLittle(count, 8)
+    data.PushLittle(count, 8)
+    data.PushLittle(size, 8)
+    data.PushLittle(start, 8)
+    data.PushLittle(117853008, 4)
+    data.PushLittle(0, 4)
+    data.PushLittle(start + size, 8)
+    data.PushLittle(1, 4)
+}

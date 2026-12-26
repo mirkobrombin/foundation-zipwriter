@@ -1,0 +1,18 @@
+format foundation.lock/v1
+root zipwriter 0.1.0
+target linux
+package crc 0.1.0 sha256:98b921fcb50fb8188ea02d0705de08092f23f19d04b65b2cc4025c19a95f99f4 registry foundation
+package flate 0.1.1 sha256:f670de26aafe0de584df875ce61570b9b48595ad9c57fe83b0854ea620362630 registry foundation
+package octets 0.1.5 sha256:e4846da215d3abcac6be82613f2a97f2bbb91a00f7f258f76017457e9f6ad2c5 registry foundation
+package texts 0.1.15 sha256:961d67d441c18041d282dbe616d643eba360eaa2ec1671c8c41671858d9e9abe registry foundation
+package vec 0.1.3 sha256:b6a526821706771e865f4e45cd5e50c9e7b7e1ea757f58741f7233b5cd1fd30c registry foundation
+package zip 0.1.0 sha256:284761ee6715f450667e2dbac89555fe3c86f6644b872740c7db8718d71a91d4 registry foundation
+edge crc octets
+edge crc vec
+edge flate texts
+edge zip flate
+edge zipwriter crc
+edge zipwriter flate
+edge zipwriter octets
+edge zipwriter vec
+edge zipwriter zip scope test

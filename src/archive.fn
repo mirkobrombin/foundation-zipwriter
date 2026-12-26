@@ -1,0 +1,243 @@
+package zipwriter
+
+import crc
+import octets
+import std.text
+import vec
+
+// Tells why an archive could not be made.
+enum Error {
+    // The name is empty, has more than 65535 bytes, begins with a slash, or
+    // has `..`, a backslash or a zero in it. Readers refuse such names, or put
+    // the file where it does not belong.
+    BadName(name String)
+    // There is an entry with this name already.
+    Twice(name String)
+    // The data could not be compressed.
+    Failed
+    // The archive was finished before.
+    Finished
+}
+
+// Returns an error in words.
+fn Reason(error Error) String {
+    match error {
+        BadName(name): "the name " + name + " cannot be used in an archive"
+        Twice(name): "the archive has two entries named " + name
+        Failed: "the data could not be compressed"
+        Finished: "the archive is finished"
+    }
+}
+
+// How an entry is written.
+struct Options {
+    // Tells how hard to compress, from 1 to 9. With zero the data is stored as
+    // it is.
+    Level i32
+    // Holds who may do what on Unix, such as 420 for 644 in octal digits.
+    Mode u64
+    // Holds when the file was changed, in seconds since 1970. Archives cannot
+    // tell of times before 1980.
+    Time u64
+    // Holds a note for people.
+    Comment String
+}
+
+// Returns the usual options: compressed, readable by all, and with the oldest
+// time that an archive can tell of. The same files make the same archive so.
+fn Usual() Options {
+    Options { Level = 6 Mode = 420 Time = 315532800 Comment = "" }
+}
+
+// An archive that is being made. Entries go to its end one after the other, so
+// it can be sent or stored while it grows.
+struct Archive {
+    data octets.Octets
+    // Counts the bytes that were taken away already.
+    gone u64
+    directory octets.Octets
+    count u64
+    names vec.Map<bool>
+    isFinished bool
+
+    // Adds a file. The parts of its name have slashes between them. Data that
+    // does not get smaller is stored as it is.
+    fn Add(
+        &self,
+        name String,
+        data octets.Octets,
+        options Options
+    ) Result<void, Error> {
+        self.check(name) else reason {
+            return .Err(reason)
+        }
+        var body = body {
+            method = 0
+            data = data.Copy()
+            sum = crc.Sum(data, crc.CRC32())
+            size = u64.From(data.Len())
+        }
+        if options.Level > 0 && !data.IsEmpty() {
+            const small = packed(data, options.Level) else {
+                return .Err(.Failed)
+            }
+            if small.Len() < data.Len() {
+                body.method = 8
+                body.data = small
+            }
+        }
+        self.put(name, body, options, options.Mode % 4096 + 32768)
+        .Ok
+    }
+
+    // Adds a folder. Files need none, so this is for empty ones, and for the
+    // rights of a folder.
+    fn AddFolder(&self, name String, options Options) Result<void, Error> {
+        self.check(name) else reason {
+            return .Err(reason)
+        }
+        self.put(
+            name + "/",
+            plain(octets.New()),
+            options,
+            options.Mode % 4096 + 16384
+        )
+        .Ok
+    }
+
+    // Adds a link that leads to another file, for programs on Unix.
+    fn AddLink(
+        &self,
+        name String,
+        target String,
+        options Options
+    ) Result<void, Error> {
+        self.check(name) else reason {
+            return .Err(reason)
+        }
+        self.put(name, plain(octets.FromText(target)), options, 41471)
+        .Ok
+    }
+
+    // Takes away what is ready, so that a large archive does not fill the
+    // memory. What `Finish` returns belongs behind all of it.
+    fn Take(&self) octets.Octets {
+        const size = u64.From(self.data.Len())
+        self.gone += size
+        replace self.data with octets.New()
+    }
+
+    // Ends the archive and returns it, or what is left of it after `Take`.
+    // Nothing can be added any more.
+    fn Finish(&self) octets.Octets {
+        if self.isFinished return octets.New()
+        self.isFinished = true
+        const start = self.offset()
+        const size = u64.From(self.directory.Len())
+        self.data.Add(self.directory)
+        self.directory = octets.New()
+        const end = start + size
+        const isLarge = self.count >= 65535 || end >= largest()
+        if isLarge {
+            const count = self.count
+            putWideEnd(&self.data, count, start, size)
+        }
+        self.data.PushLittle(101010256, 4)
+        self.data.PushLittle(0, 4)
+        const shown = atMost(self.count, 65535)
+        self.data.PushLittle(shown, 2)
+        self.data.PushLittle(shown, 2)
+        self.data.PushLittle(atMost(size, largest()), 4)
+        self.data.PushLittle(atMost(start, largest()), 4)
+        self.data.PushLittle(0, 2)
+        self.Take()
+    }
+
+    fn offset(self) u64 {
+        self.gone + u64.From(self.data.Len())
+    }
+
+    // Looks at a name, and notes it.
+    fn check(&self, name String) Result<void, Error> {
+        if self.isFinished return .Err(.Finished)
+        if !isGoodName(name) return .Err(.BadName(name = text.Copy(name)))
+        if self.names.Has(name) return .Err(.Twice(name = text.Copy(name)))
+        discard self.names.Set(text.Copy(name), true)
+        .Ok
+    }
+
+    fn put(
+        &self,
+        name String,
+        body body,
+        options Options,
+        mode u64
+    ) void {
+        const start = self.offset()
+        const stored = u64.From(body.data.Len())
+        const isWide = body.size >= largest() || stored >= largest()
+        var version u64 = 20
+        if isWide || start >= largest() {
+            version = 45
+        }
+        const middle = middleOf(name, body, options, version)
+        const times = timeField(options.Time)
+        const raw = octets.FromText(name)
+        self.data.PushLittle(67324752, 4)
+        self.data.Add(middle)
+        var here = octets.New()
+        if isWide {
+            here.PushLittle(1, 2)
+            here.PushLittle(16, 2)
+            here.PushLittle(body.size, 8)
+            here.PushLittle(stored, 8)
+        }
+        here.Add(times)
+        self.data.PushLittle(u64.From(here.Len()), 2)
+        self.data.Add(raw)
+        self.data.Add(here)
+        self.data.Add(body.data)
+        const wide = wideField(body.size, stored, start)
+        self.note(middle, u64.From(wide.Len() + times.Len()))
+        const note = commentOf(options.Comment)
+        self.directory.PushLittle(u64.From(note.Len()), 2)
+        // It is on the first disk, and nothing is known about its text.
+        self.directory.PushLittle(0, 4)
+        var attributes = mode * 65536
+        if mode / 4096 == 4 {
+            attributes += 16
+        }
+        self.directory.PushLittle(attributes, 4)
+        self.directory.PushLittle(atMost(start, largest()), 4)
+        self.directory.Add(raw)
+        self.directory.Add(wide)
+        self.directory.Add(times)
+        self.directory.Add(note)
+        self.count += 1
+    }
+
+    // Begins an entry of the directory.
+    fn note(
+        &self,
+        middle octets.Octets,
+        extra u64
+    ) void {
+        self.directory.PushLittle(33639248, 4)
+        // It was made on Unix.
+        self.directory.PushLittle(813, 2)
+        self.directory.Add(middle)
+        self.directory.PushLittle(extra, 2)
+    }
+}
+
+// Begins an archive with nothing in it.
+fn New() Archive {
+    Archive {
+        data = octets.New()
+        gone = 0
+        directory = octets.New()
+        count = 0
+        names = vec.NewMap<bool>()
+        isFinished = false
+    }
+}

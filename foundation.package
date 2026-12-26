@@ -1,0 +1,12 @@
+format foundation.package/v1
+name zipwriter
+version 0.1.0
+language 2
+fcs strict
+source src
+test_source tests
+dependency crc ^0.1.0 registry foundation
+dependency flate ^0.1.1 registry foundation
+dependency octets ^0.1.5 registry foundation
+dependency vec ^0.1.3 registry foundation
+dependency zip ^0.1.0 registry foundation scope test
