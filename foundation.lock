@@ -1,5 +1,5 @@
 format foundation.lock/v1
-root zipwriter 0.1.0
+root zipwriter 0.1.1
 target linux
 package crc 0.1.0 sha256:98b921fcb50fb8188ea02d0705de08092f23f19d04b65b2cc4025c19a95f99f4 registry foundation
 package flate 0.1.1 sha256:f670de26aafe0de584df875ce61570b9b48595ad9c57fe83b0854ea620362630 registry foundation

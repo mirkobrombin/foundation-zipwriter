@@ -134,8 +134,8 @@ struct Archive {
         self.isFinished = true
         const start = self.offset()
         const size = u64.From(self.directory.Len())
-        self.data.Add(self.directory)
-        self.directory = octets.New()
+        const directory = replace self.directory with octets.New()
+        self.data.Add(directory)
         const end = start + size
         const isLarge = self.count >= 65535 || end >= largest()
         if isLarge {
